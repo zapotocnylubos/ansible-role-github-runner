@@ -1,0 +1,241 @@
+# What outlives the jobs. buildkitd listens without TLS, and whoever reaches it builds with its cache, so the namespace
+# takes connections from the runners and from itself only. k3s enforces network policies.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: runners-only
+  namespace: ci-cache
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: arc-runners
+        - podSelector: {}
+{% for mirror in _github_runner_mirrors %}
+---
+# local-path volumes do not enforce their size: the mirror's TTL is what bounds it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mirror-{{ mirror.name }}
+  namespace: ci-cache
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+---
+# It holds no credentials, so it serves public images only. For another it answers "not found", and Docker then asks the
+# registry itself with the job's own login, as it does when the mirror does not answer.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mirror-{{ mirror.name }}
+  namespace: ci-cache
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mirror-{{ mirror.name }}
+  template:
+    metadata:
+      labels:
+        app: mirror-{{ mirror.name }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: registry
+          image: {{ _github_runner_mirror_image }}
+          env:
+            - name: REGISTRY_PROXY_REMOTEURL
+              value: {{ mirror.upstream }}
+            # Deleted this long after it was fetched, pulled since or not.
+            - name: REGISTRY_PROXY_TTL
+              value: 168h
+            # Off: a layer two images share is deleted with the first of them, and this cache would go on answering
+            # with its size and no bytes (distribution/distribution#2367).
+            - name: REGISTRY_STORAGE_CACHE_BLOBDESCRIPTOR
+              value: ""
+            - name: REGISTRY_LOG_LEVEL
+              value: info
+          ports:
+            - name: registry
+              containerPort: 5000
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          readinessProbe:
+            exec:
+              command: &probe_{{ mirror.name | replace('-', '_') }}
+                - wget
+                - -q
+                - -O
+                - /dev/null
+                - http://127.0.0.1:5000/v2/
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: *probe_{{ mirror.name | replace('-', '_') }}
+            periodSeconds: 30
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/registry
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: mirror-{{ mirror.name }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mirror-{{ mirror.name }}
+  namespace: ci-cache
+spec:
+  selector:
+    app: mirror-{{ mirror.name }}
+  ports:
+    - name: registry
+      port: 5000
+      targetPort: registry
+{% endfor %}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: buildkitd
+  namespace: ci-cache
+data:
+  buildkitd.toml: |
+{{ lookup('ansible.builtin.template', 'buildkitd.toml.j2') | indent(4, true) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: buildkitd
+  namespace: ci-cache
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 40Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: buildkitd
+  namespace: ci-cache
+spec:
+  replicas: 1
+  # A second one on the same volume would corrupt it.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: buildkitd
+  template:
+    metadata:
+      labels:
+        app: buildkitd
+      annotations:
+        # Read only at its start, so a change replaces the pod.
+        github-runner-role/config: {{ lookup('ansible.builtin.template', 'buildkitd.toml.j2') | hash('sha256') }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: buildkitd
+          image: {{ _github_runner_buildkit_image }}
+          args:
+            - --config
+            - /etc/buildkit/buildkitd.toml
+          ports:
+            - name: buildkitd
+              containerPort: 1234
+          # Root of the machine, as Docker in the jobs is: it runs the containers of the build steps. A step itself gets
+          # no privilege.
+          securityContext:
+            privileged: true
+          readinessProbe:
+            exec:
+              command: ["buildctl", "debug", "workers"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["buildctl", "debug", "workers"]
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              memory: 8Gi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/buildkit
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/buildkit
+      volumes:
+        - name: config
+          configMap:
+            name: buildkitd
+        - name: state
+          persistentVolumeClaim:
+            claimName: buildkitd
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: buildkitd
+  namespace: ci-cache
+spec:
+  selector:
+    app: buildkitd
+  ports:
+    - name: buildkitd
+      port: 1234
+      targetPort: buildkitd
+---
+# Where Docker in the jobs looks for a registry's images: at its mirror first, then at its own address. A Service with
+# no running pod drops connections, so without dial_timeout each request to a stopped mirror would wait 30 seconds.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dind-registries
+  namespace: arc-runners
+data:
+{% for mirror in _github_runner_mirrors %}
+  {{ mirror.registry }}: |
+    server = "{{ mirror.upstream }}"
+
+    [host."http://mirror-{{ mirror.name }}.ci-cache.svc.cluster.local:5000"]
+      capabilities = ["pull", "resolve"]
+      dial_timeout = "1s"
+{% endfor %}

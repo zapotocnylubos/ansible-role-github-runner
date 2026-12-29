@@ -1,0 +1,95 @@
+---
+- name: The controller
+  ansible.builtin.include_tasks: release.yml
+  vars:
+    github_runner_release:
+      name: arc
+      namespace: arc-system
+      chart: gha-runner-scale-set-controller
+      values: controller-values
+      wait: true
+      redo: false
+
+- name: The GitHub App's credentials
+  ansible.builtin.include_tasks: objects.yml
+  vars:
+    github_runner_objects: secret
+
+# Helm does not wait for it: what it waits for is checked below, where the reason can be told.
+- name: The runner scale set
+  ansible.builtin.include_tasks: release.yml
+  vars:
+    github_runner_release:
+      name: "{{ github_runner_name }}"
+      namespace: arc-runners
+      chart: gha-runner-scale-set
+      values: runner-values
+      wait: false
+      redo: "{{ github_runner_paused or github_runner_missing }}"
+
+- name: Forget that it was left without room for jobs
+  ansible.builtin.command: >-
+    k3s kubectl annotate autoscalingrunnerset {{ github_runner_name }} --namespace=arc-runners {{ _github_runner_note }}-
+  when: github_runner_paused
+  changed_when: true
+
+# The listener is what GitHub hands the jobs to. It is there only once GitHub took the credentials, and the set has seen
+# its last change through only once GitHub took the group too: until then an earlier listener may go on.
+- name: Check that GitHub accepts them
+  when: not ansible_check_mode
+  block:
+    - name: Wait until the runners listen for jobs
+      vars:
+        items: "{{ (github_runner_listening.stdout | default('{}', true) | from_json).get('items', []) }}"
+        listeners: >-
+          {{ items | selectattr('kind', 'equalto', 'AutoscalingListener')
+             | selectattr('spec.autoscalingRunnerSetName', 'equalto', github_runner_name)
+             | selectattr('spec.githubConfigSecret', 'equalto', _github_runner_secret)
+             | selectattr('spec.maxRunners', 'defined') | selectattr('spec.maxRunners', 'equalto', github_runner_max | int)
+             | map(attribute='metadata.name') | list }}
+        conditions: >-
+          {{ items | selectattr('kind', 'equalto', 'Pod') | selectattr('metadata.name', 'in', listeners)
+             | rejectattr('metadata.deletionTimestamp', 'defined')
+             | map(attribute='status.conditions', default=[]) | flatten }}
+        sets: >-
+          {{ items | selectattr('kind', 'equalto', 'AutoscalingRunnerSet')
+             | selectattr('metadata.name', 'equalto', github_runner_name)
+             | selectattr('status.phase', 'defined') | selectattr('status.phase', 'equalto', 'Running') | list }}
+      ansible.builtin.command: k3s kubectl get autoscalingrunnersets,autoscalinglisteners,pods --all-namespaces --output=json
+      register: github_runner_listening
+      changed_when: false
+      until:
+        - github_runner_listening.rc == 0
+        - sets | length == 1
+        - sets[0].status.observedGeneration | default(sets[0].metadata.generation) == sets[0].metadata.generation
+        - conditions | selectattr('type', 'equalto', 'Ready') | selectattr('status', 'equalto', 'True') | list | length > 0
+      retries: "{{ _github_runner_listen_tries }}"
+      delay: 5
+  rescue:
+    - name: Ask the controller why not
+      ansible.builtin.command: k3s kubectl logs --namespace=arc-system deployment/arc-gha-rs-controller --since=10m
+      register: github_runner_log
+      changed_when: false
+      failed_when: false
+
+    - name: Say why the runners do not listen
+      vars:
+        errors: "{{ github_runner_log.stdout_lines | default([]) | select('search', '\"error\":') | list }}"
+      ansible.builtin.fail:
+        msg: >-
+          The runners do not listen for jobs. Check github_runner_app_id, github_runner_installation_id and
+          github_runner_private_key, the App's permissions, and that github_runner_group exists. The controller's last
+          error: {{ errors | last | regex_search('"error":"(?:[^"\\\\]|\\\\.)*"') if errors else 'none, see kubectl get pods -n arc-system' }}
+
+- name: Find credentials no longer used
+  ansible.builtin.command: >-
+    k3s kubectl get secrets --namespace=arc-runners --selector=app.kubernetes.io/managed-by=github-runner-role
+    --output=jsonpath={.items[*].metadata.name}
+  register: github_runner_secrets
+  changed_when: false
+  check_mode: false
+
+- name: Remove them
+  ansible.builtin.command: "k3s kubectl delete secret --namespace=arc-runners {{ item }}"
+  loop: "{{ github_runner_secrets.stdout.split() | difference([_github_runner_secret]) }}"
+  changed_when: true

@@ -1,0 +1,84 @@
+githubConfigUrl: {{ github_runner_url }}
+githubConfigSecret: {{ _github_runner_secret }}
+runnerScaleSetName: {{ github_runner_name }}
+# Quoted twice: the chart writes it without quotes.
+runnerGroup: {{ github_runner_group | to_json | to_json }}
+minRunners: {{ github_runner_min }}
+maxRunners: {{ github_runner_max }}
+controllerServiceAccount:
+  namespace: arc-system
+  name: arc-controller
+# Docker in the job, as the chart's containerMode dind writes it, but with its image pinned and the mirrors known to it.
+template:
+  spec:
+    initContainers:
+      - name: init-dind-externals
+        image: {{ github_runner_image }}
+        command: ["cp", "-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
+        volumeMounts:
+          - name: dind-externals
+            mountPath: /home/runner/tmpDir
+      - name: dind
+        image: {{ _github_runner_dind_image }}
+        restartPolicy: Always
+        args:
+          - dockerd
+          - --host=unix:///var/run/docker.sock
+          - --group=$(DOCKER_GROUP_GID)
+        env:
+          - name: DOCKER_GROUP_GID
+            value: "123"
+        securityContext:
+          privileged: true
+        startupProbe:
+          exec:
+            command: ["docker", "info"]
+          initialDelaySeconds: 0
+          failureThreshold: 24
+          periodSeconds: 5
+          timeoutSeconds: 5
+        volumeMounts:
+          - name: work
+            mountPath: /home/runner/_work
+          - name: dind-sock
+            mountPath: /var/run
+          - name: dind-externals
+            mountPath: /home/runner/externals
+          - name: dind-registries
+            mountPath: /etc/docker/certs.d
+            readOnly: true
+    containers:
+      - name: runner
+        image: {{ github_runner_image }}
+        command: ["/home/runner/run.sh"]
+        env:
+          - name: DOCKER_HOST
+            value: unix:///var/run/docker.sock
+          - name: RUNNER_WAIT_FOR_DOCKER_IN_SECONDS
+            value: "120"
+        resources:
+          requests:
+            cpu: "1"
+            memory: 2Gi
+          limits:
+            memory: {{ github_runner_memory }}
+        volumeMounts:
+          - name: work
+            mountPath: /home/runner/_work
+          - name: dind-sock
+            mountPath: /var/run
+    volumes:
+      - name: work
+        emptyDir: {}
+      - name: dind-sock
+        emptyDir: {}
+      - name: dind-externals
+        emptyDir: {}
+      - name: dind-registries
+        configMap:
+          name: dind-registries
+          items:
+{% for mirror in _github_runner_mirrors %}
+            - key: {{ mirror.registry }}
+              path: {{ mirror.registry }}/hosts.toml
+{% endfor %}

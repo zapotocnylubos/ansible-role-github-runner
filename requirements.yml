@@ -1,0 +1,15 @@
+---
+# The role itself needs neither. Molecule makes its machine with community.docker's Docker, and the tests put the
+# baseline role's firewall on it.
+collections:
+  # From GitHub, with the one it depends on: an outage of Ansible Galaxy would stop every test and release.
+  - name: https://github.com/ansible-collections/community.library_inventory_filtering.git
+    type: git
+    version: 1.1.5
+  - name: https://github.com/ansible-collections/community.docker.git
+    type: git
+    version: 5.4.2
+roles:
+  - name: zapotocnylubos.baseline
+    src: git+https://github.com/zapotocnylubos/ansible-role-baseline.git
+    version: v1.0.5

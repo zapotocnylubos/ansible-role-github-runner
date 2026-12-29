@@ -1,0 +1,160 @@
+---
+- name: Create the role's state directory
+  ansible.builtin.file:
+    path: "{{ _github_runner_state_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# Before anything it is looked for by, so that a run cut off after this is finished by the next.
+- name: Mark the cluster as the role's
+  ansible.builtin.copy:
+    content: "The k3s on this machine is deployed by the github-runner role.\n"
+    dest: "{{ _github_runner_state_dir }}/cluster"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create the other directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ _github_runner_dir }}"
+    - "{{ _github_runner_dir }}/helm-{{ _github_runner_helm_version }}"
+    - /etc/rancher
+    - /etc/rancher/k3s
+
+- name: Download k3s
+  vars:
+    release: "https://github.com/k3s-io/k3s/releases/download/{{ _github_runner_k3s_version | urlencode }}"
+  ansible.builtin.get_url:
+    url: "{{ release }}/k3s{{ '' if _github_runner_arch == 'amd64' else '-' ~ _github_runner_arch }}"
+    dest: /usr/local/bin/k3s
+    checksum: "sha256:{{ release }}/sha256sum-{{ _github_runner_arch }}.txt"
+    owner: root
+    group: root
+    mode: "0755"
+    timeout: 60
+  register: github_runner_download
+  retries: 3
+  delay: 5
+  until: github_runner_download is succeeded
+
+- name: Give people kubectl
+  ansible.builtin.file:
+    src: k3s
+    dest: /usr/local/bin/kubectl
+    state: link
+    # In check mode on a new machine, what it points to is not there yet.
+    force: "{{ ansible_check_mode }}"
+
+- name: Write k3s's configuration
+  ansible.builtin.template:
+    src: config.yml.j2
+    dest: /etc/rancher/k3s/config.yaml
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Write k3s's unit
+  ansible.builtin.template:
+    src: k3s.service.j2
+    dest: /etc/systemd/system/k3s.service
+    owner: root
+    group: root
+    mode: "0644"
+
+# What the running k3s was started with is written down once it is up, so a run that stopped before its restart is
+# finished by the next.
+- name: Read what k3s was last started with
+  ansible.builtin.slurp:
+    src: "{{ _github_runner_state_dir }}/started"
+  register: github_runner_started
+  failed_when: false
+
+- name: Work out what it should be started with
+  ansible.builtin.set_fact:
+    github_runner_start: >-
+      {{ _github_runner_k3s_version }}
+      {{ (lookup('ansible.builtin.template', 'config.yml.j2') ~ lookup('ansible.builtin.template', 'k3s.service.j2')) | hash('sha256') }}
+
+# Running jobs go on through it.
+- name: Start k3s, or restart it with what changed
+  ansible.builtin.systemd_service:
+    name: k3s
+    enabled: true
+    state: "{{ 'started' if github_runner_started.content | default('') | b64decode | trim == github_runner_start | trim else 'restarted' }}"
+    daemon_reload: true
+  # In check mode on a new machine the unit is not there yet; the note below reports the change.
+  when: not (ansible_check_mode and github_runner_started.content is not defined)
+
+- name: Wait until the cluster answers
+  ansible.builtin.command: k3s kubectl get nodes --output=jsonpath={.items[*].metadata.name}
+  register: github_runner_nodes
+  until: github_runner_nodes.rc == 0 and github_runner_nodes.stdout | length > 0
+  retries: 60
+  delay: 3
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Wait until its node is ready
+  ansible.builtin.command: k3s kubectl wait --for=condition=Ready node --all --timeout=180s
+  changed_when: false
+
+- name: Note what k3s was started with
+  ansible.builtin.copy:
+    content: "{{ github_runner_start | trim }}\n"
+    dest: "{{ _github_runner_state_dir }}/started"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Download Helm
+  vars:
+    archive: "helm-{{ _github_runner_helm_version }}-linux-{{ _github_runner_arch }}.tar.gz"
+  ansible.builtin.get_url:
+    url: "https://get.helm.sh/{{ archive }}"
+    dest: "{{ _github_runner_dir }}/{{ archive }}"
+    checksum: "sha256:https://get.helm.sh/{{ archive }}.sha256sum"
+    owner: root
+    group: root
+    mode: "0644"
+    timeout: 60
+  register: github_runner_download
+  retries: 3
+  delay: 5
+  until: github_runner_download is succeeded
+  # In check mode on a new machine, the directory it goes in is not there yet.
+  when: not (ansible_check_mode and github_runner_started.content is not defined)
+
+# In check mode nothing was downloaded, so the Helm that is there answers for what runs.
+- name: Look for its archive
+  ansible.builtin.stat:
+    path: "{{ _github_runner_dir }}/helm-{{ _github_runner_helm_version }}-linux-{{ _github_runner_arch }}.tar.gz"
+  register: github_runner_archive
+
+# Compared with the archive each time, so one that was cut off is done again.
+- name: Unpack Helm
+  ansible.builtin.unarchive:
+    src: "{{ github_runner_archive.stat.path }}"
+    dest: "{{ _github_runner_dir }}/helm-{{ _github_runner_helm_version }}"
+    remote_src: true
+  when: github_runner_archive.stat.exists
+
+- name: Give people helm
+  ansible.builtin.file:
+    src: "{{ _github_runner_helm_wanted }}"
+    dest: "{{ _github_runner_helm }}"
+    state: link
+    force: "{{ ansible_check_mode }}"
+
+- name: Look for Helm
+  ansible.builtin.stat:
+    path: "{{ _github_runner_helm }}"
+    follow: true
+  register: github_runner_helm_there

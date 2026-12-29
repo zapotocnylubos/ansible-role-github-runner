@@ -1,0 +1,43 @@
+---
+# Installs or changes the Helm release github_runner_release: name, namespace, chart, values (a template), wait, and redo
+# to do so even when nothing changed. What it was made from is kept as its description, and compared.
+- name: "Read the release {{ github_runner_release.name }}"
+  ansible.builtin.command: >-
+    {{ _github_runner_helm }} status {{ github_runner_release.name }} --namespace={{ github_runner_release.namespace }} --output=json
+  environment:
+    KUBECONFIG: "{{ _github_runner_kubeconfig }}"
+  register: github_runner_status
+  changed_when: false
+  check_mode: false
+  failed_when: github_runner_status.rc != 0 and 'not found' not in github_runner_status.stderr
+
+- name: "Compare the release {{ github_runner_release.name }}"
+  ansible.builtin.set_fact:
+    github_runner_release_is: "{{ github_runner_status.stdout | from_json if github_runner_status.rc == 0 else {} }}"
+    github_runner_release_values: "{{ lookup('ansible.builtin.template', github_runner_release['values'] ~ '.yml.j2') }}"
+
+# Helm refuses to touch a release whose last change was cut off.
+- name: "Forget a change that was cut off: {{ github_runner_release.name }}"
+  ansible.builtin.command: >-
+    k3s kubectl delete secret --namespace={{ github_runner_release.namespace }}
+    sh.helm.release.v1.{{ github_runner_release.name }}.v{{ github_runner_release_is.version }}
+  when: github_runner_release_is.info.status | default('') is match('pending-')
+  changed_when: true
+
+- name: "Install {{ github_runner_release.name }}"
+  vars:
+    made_from: "{{ (_github_runner_arc_version ~ github_runner_release_values) | hash('sha256') }}"
+  ansible.builtin.command:
+    cmd: >-
+      {{ _github_runner_helm }} upgrade --install {{ github_runner_release.name }}
+      {{ _github_runner_arc_charts }}/{{ github_runner_release.chart }} --version={{ _github_runner_arc_version }}
+      --namespace={{ github_runner_release.namespace }} --server-side=true --force-conflicts --history-max=3
+      --description={{ made_from }} --values=- {{ '--wait --timeout=5m' if github_runner_release.wait else '' }}
+    stdin: "{{ github_runner_release_values }}"
+  environment:
+    KUBECONFIG: "{{ _github_runner_kubeconfig }}"
+  when: >-
+    github_runner_release.redo
+    or github_runner_release_is.info.status | default('') != 'deployed'
+    or github_runner_release_is.info.description | default('') != made_from
+  changed_when: true

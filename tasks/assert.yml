@@ -1,0 +1,107 @@
+---
+- name: Check whose runners they are
+  ansible.builtin.assert:
+    that:
+      - github_runner_url is defined
+      - github_runner_url is string
+      - github_runner_url is match(_github_runner_url_pattern)
+    fail_msg: >-
+      github_runner_url is whose jobs to run, https://github.com/<organization> or
+      https://github.com/<owner>/<repository>, with no trailing slash. An enterprise cannot be used with a GitHub App.
+    quiet: true
+
+- name: Check the name
+  ansible.builtin.assert:
+    that:
+      - github_runner_name is defined
+      - github_runner_name is string
+      - github_runner_name is match('^[a-z]([a-z0-9-]{0,43}[a-z0-9])?\Z')
+      # The chart writes the name without quotes, where these are not text.
+      - github_runner_name not in ['y', 'n', 'yes', 'no', 'on', 'off', 'true', 'false', 'null']
+    fail_msg: >-
+      github_runner_name is what workflows write in runs-on: up to 45 lowercase letters, digits and dashes, starting
+      with a letter, and no word that YAML reads as something else, such as on.
+    quiet: true
+
+- name: Check the GitHub App
+  ansible.builtin.assert:
+    that:
+      - github_runner_app_id is defined
+      - github_runner_app_id | string is match('^([0-9]+|Iv[A-Za-z0-9.]+)\Z')
+      - github_runner_installation_id is defined
+      - github_runner_installation_id | string is match('^[0-9]+\Z')
+    fail_msg: >-
+      github_runner_app_id is the GitHub App's ID or client ID, and github_runner_installation_id the number at the end
+      of the address of its installation, https://github.com/organizations/<organization>/settings/installations/<number>.
+    quiet: true
+
+- name: Check the GitHub App's key
+  ansible.builtin.assert:
+    that:
+      - github_runner_private_key is defined
+      - github_runner_private_key is string
+      - github_runner_private_key | trim is match('^-----BEGIN (RSA )?PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+\n-----END (RSA )?PRIVATE KEY-----\Z')
+    fail_msg: >-
+      github_runner_private_key is the whole PEM file GitHub gave you for the App, with its BEGIN and END lines and its
+      line breaks.
+    quiet: true
+
+- name: Check the runners
+  ansible.builtin.assert:
+    that:
+      - github_runner_group is string
+      - github_runner_group is match('^[^\s"\\\\]([^\n\r\t"\\\\]*[^\s"\\\\])?\Z')
+      - github_runner_min | string is match('^[0-9]+\Z')
+      - github_runner_max | string is match('^[1-9][0-9]*\Z')
+      - github_runner_min | int <= github_runner_max | int
+      - github_runner_image is string
+      - github_runner_image is match('^[a-z0-9][A-Za-z0-9._:/@-]+\Z')
+    fail_msg: >-
+      github_runner_group is a runner group's name, github_runner_min and github_runner_max are numbers, the second at
+      least 1 and no smaller than the first, and github_runner_image is an image.
+    quiet: true
+
+- name: Check the memory
+  ansible.builtin.assert:
+    that:
+      - github_runner_memory is string
+      - github_runner_memory is match('^[1-9][0-9]*(Mi|Gi)\Z')
+      - (github_runner_memory[:-2] | int) * (1024 if github_runner_memory.endswith('Gi') else 1) >= 2048
+    fail_msg: github_runner_memory is the most memory a job's steps may use, such as 8Gi, and 2Gi at least.
+    quiet: true
+
+- name: Check the machine
+  ansible.builtin.assert:
+    that:
+      - _github_runner_arch in ['amd64', 'arm64']
+      - ansible_facts.service_mgr == 'systemd'
+    fail_msg: The role needs a 64-bit Intel, AMD or Arm machine with systemd.
+    quiet: true
+
+# A Kubernetes the role did not make is never adopted. Its own is known by the marker it writes first.
+- name: Look for the role's marker
+  ansible.builtin.stat:
+    path: "{{ _github_runner_state_dir }}/cluster"
+  register: github_runner_marker
+
+- name: Look for a Kubernetes made otherwise
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/local/bin/k3s
+    - /usr/local/bin/kubectl
+    - /etc/rancher
+    - /var/lib/rancher
+  register: github_runner_foreign
+  when: not github_runner_marker.stat.exists
+
+- name: Refuse a Kubernetes the role did not make
+  ansible.builtin.assert:
+    that: >-
+      github_runner_marker.stat.exists
+      or github_runner_foreign.results | selectattr('stat.exists') | list | length == 0
+    fail_msg: >-
+      This machine already has a k3s or kubectl that this role did not make:
+      {{ github_runner_foreign.results | default([]) | selectattr('stat.exists', 'defined') | selectattr('stat.exists')
+         | map(attribute='item') | join(', ') }}. The runners need a machine of their own: a job can become root on it.
+    quiet: true

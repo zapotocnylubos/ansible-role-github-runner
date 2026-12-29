@@ -1,0 +1,212 @@
+---
+# The controller has no upgrade in place: GitHub's way is to remove the runners, the controller and its CRDs, and install
+# again. Runners of another name or for another organization are removed the same way. Before it, no new job is taken and
+# the running ones finish; jobs queued meanwhile wait at GitHub.
+- name: Read the runners there are
+  ansible.builtin.command: k3s kubectl get autoscalingrunnersets --namespace=arc-runners --output=json
+  register: github_runner_sets
+  changed_when: false
+  check_mode: false
+  failed_when:
+    - github_runner_sets.rc != 0
+    - "'have a resource type' not in github_runner_sets.stderr"
+
+- name: Read the controller there is
+  ansible.builtin.command: "{{ _github_runner_helm }} list --namespace=arc-system --output=json"
+  environment:
+    KUBECONFIG: "{{ _github_runner_kubeconfig }}"
+  register: github_runner_controller
+  changed_when: false
+  check_mode: false
+
+# before is what a set was told when it last took jobs. It is noted in the set itself while that is changed, so that a run
+# that was cut off, or that gives up, can be undone.
+- name: Work out what must go
+  vars:
+    sets: "{{ (github_runner_sets.stdout | from_json)['items'] if github_runner_sets.rc == 0 else [] }}"
+    charts: "{{ github_runner_controller.stdout | from_json | selectattr('name', 'equalto', 'arc') | map(attribute='chart') | list }}"
+    controller_goes: "{{ charts | length > 0 and charts != ['gha-runner-scale-set-controller-' ~ _github_runner_arc_version] }}"
+    same: >-
+      {{ sets | selectattr('metadata.name', 'equalto', github_runner_name)
+         | selectattr('spec.githubConfigUrl', 'equalto', github_runner_url)
+         | rejectattr('metadata.deletionTimestamp', 'defined') | list }}
+  ansible.builtin.set_fact:
+    github_runner_controller_goes: "{{ controller_goes }}"
+    github_runner_leaving: "{{ sets if controller_goes else sets | difference(same) }}"
+    # Helm may still count one as installed that is not there.
+    github_runner_missing: "{{ same | length == 0 }}"
+    # One that stays, but was left without room for jobs.
+    github_runner_paused: >-
+      {{ same | selectattr('metadata.annotations', 'defined')
+         | selectattr('metadata.annotations', 'contains', _github_runner_note) | list | length > 0 }}
+
+# With a new key the old one may be dead already, and the controller needs one that works to remove runners from GitHub.
+- name: The GitHub App's credentials
+  ansible.builtin.include_tasks: objects.yml
+  vars:
+    github_runner_objects: secret
+  when: github_runner_leaving | length > 0
+
+- name: Replace them
+  when: github_runner_leaving | length > 0
+  block:
+    # The note is made in one expression, so that older versions of Ansible keep it a text and its numbers numbers. A set
+    # an earlier run was removing may be gone by now.
+    - name: Take no new jobs
+      ansible.builtin.command:
+        argv:
+          - k3s
+          - kubectl
+          - patch
+          - autoscalingrunnerset
+          - "{{ item.metadata.name }}"
+          - --namespace=arc-runners
+          - --type=merge
+          - >-
+            --patch={{ {'metadata': {'annotations': {_github_runner_note:
+                          (item.metadata.annotations | default({}))[_github_runner_note]
+                          | default({'minRunners': item.spec.minRunners | default(0),
+                                     'maxRunners': item.spec.maxRunners | default(none),
+                                     'githubConfigSecret': item.spec.githubConfigSecret} | to_json)}},
+                        'spec': {'minRunners': 0, 'maxRunners': 0,
+                                 'githubConfigSecret': _github_runner_secret if item.spec.githubConfigUrl == github_runner_url
+                                                       else item.spec.githubConfigSecret}} | to_json }}
+      loop: "{{ github_runner_leaving }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      register: github_runner_told
+      changed_when: github_runner_told.rc == 0
+      failed_when: github_runner_told.rc != 0 and 'NotFound' not in github_runner_told.stderr
+
+    # The controller makes a listener with them only once GitHub let them in. Until then the old runners must stay: they
+    # may be the only ones that work.
+    - name: Wait until GitHub accepts the credentials
+      vars:
+        accepted: >-
+          {{ (github_runner_accepted.stdout | default('{}', true) | from_json).get('items', [])
+             | selectattr('spec.githubConfigSecret', 'equalto', _github_runner_secret)
+             | map(attribute='spec.autoscalingRunnerSetName') | list }}
+      ansible.builtin.command: k3s kubectl get autoscalinglisteners --namespace=arc-system --output=json
+      register: github_runner_accepted
+      changed_when: false
+      until:
+        - github_runner_accepted.rc == 0
+        - >-
+          github_runner_leaving | rejectattr('metadata.deletionTimestamp', 'defined')
+          | selectattr('spec.githubConfigUrl', 'equalto', github_runner_url) | map(attribute='metadata.name')
+          | difference(accepted) | length == 0
+      retries: "{{ _github_runner_listen_tries }}"
+      delay: 5
+      when: not ansible_check_mode
+
+    # A listener with no room left starts nothing, and the controller removes the runners that wait for a job. The
+    # listener's own 0 is left out of what the cluster says about it.
+    - name: Wait until the running jobs finish
+      vars:
+        items: "{{ (github_runner_busy.stdout | default('{}', true) | from_json).get('items', []) }}"
+        names: "{{ github_runner_leaving | map(attribute='metadata.name') | list }}"
+        listeners: >-
+          {{ items | selectattr('kind', 'equalto', 'AutoscalingListener')
+             | selectattr('spec.autoscalingRunnerSetName', 'in', names)
+             | selectattr('spec.maxRunners', 'defined') | rejectattr('spec.maxRunners', 'equalto', 0) | list }}
+        runners: "{{ items | selectattr('kind', 'equalto', 'EphemeralRunner') | list }}"
+        done: "{{ runners | selectattr('status.phase', 'defined')
+                  | selectattr('status.phase', 'in', ['Succeeded', 'Failed', 'Outdated']) | list }}"
+      ansible.builtin.command: k3s kubectl get autoscalinglisteners,ephemeralrunners --all-namespaces --output=json
+      register: github_runner_busy
+      changed_when: false
+      until:
+        - github_runner_busy.rc == 0
+        - listeners | length == 0
+        - runners | length == done | length
+      retries: "{{ (_github_runner_drain_minutes * 6) | int }}"
+      delay: 10
+      when: not ansible_check_mode
+  rescue:
+    - name: Take jobs again
+      ansible.builtin.command:
+        argv:
+          - k3s
+          - kubectl
+          - patch
+          - autoscalingrunnerset
+          - "{{ item.metadata.name }}"
+          - --namespace=arc-runners
+          - --type=merge
+          - >-
+            --patch={{ {'metadata': {'annotations': {_github_runner_note: none}},
+                        'spec': (item.metadata.annotations[_github_runner_note] | from_json)
+                                if _github_runner_note in (item.metadata.annotations | default({}))
+                                else {'minRunners': item.spec.minRunners | default(0),
+                                      'maxRunners': item.spec.maxRunners | default(none),
+                                      'githubConfigSecret': item.spec.githubConfigSecret}} | to_json }}
+      loop: "{{ github_runner_leaving }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      register: github_runner_told
+      changed_when: github_runner_told.rc == 0
+      failed_when: github_runner_told.rc != 0 and 'NotFound' not in github_runner_told.stderr
+
+    - name: Say why nothing was replaced
+      vars:
+        why:
+          Wait until GitHub accepts the credentials: >-
+            GitHub did not accept the App's credentials. Check github_runner_app_id, github_runner_installation_id and
+            github_runner_private_key, and the App's permissions. See why with: kubectl logs -n arc-system
+            deployment/arc-gha-rs-controller.
+          Wait until the running jobs finish: >-
+            Some were still there after {{ _github_runner_drain_minutes }} minutes. See them with: kubectl get
+            ephemeralrunners -n arc-runners. Apply again when their jobs are done, or cancel the jobs on GitHub.
+      ansible.builtin.fail:
+        msg: >-
+          The runners must be replaced, but nothing was removed, and they go on as before.
+          {{ why[ansible_failed_task.name | split(' : ') | last] | default(ansible_failed_result.msg | default('')) }}
+
+# The scale set's own release, whatever it was named.
+- name: Remove the runners
+  ansible.builtin.command: >-
+    {{ _github_runner_helm }} uninstall {{ item.metadata.annotations['meta.helm.sh/release-name'] | default(item.metadata.name) }}
+    --namespace=arc-runners --ignore-not-found
+  environment:
+    KUBECONFIG: "{{ _github_runner_kubeconfig }}"
+  loop: "{{ github_runner_leaving }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  changed_when: true
+
+- name: Wait until they are gone, at GitHub too
+  ansible.builtin.command: >-
+    k3s kubectl wait --for=delete autoscalingrunnerset/{{ item.metadata.name }} --namespace=arc-runners --timeout=300s
+  loop: "{{ github_runner_leaving }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  register: github_runner_gone
+  changed_when: false
+  failed_when: false
+
+- name: Check that they are gone
+  ansible.builtin.assert:
+    that: github_runner_gone.results | default([]) | selectattr('rc', 'defined') | rejectattr('rc', 'equalto', 0) | list | length == 0
+    fail_msg: >-
+      The controller could not remove the old runners from GitHub, most likely because their GitHub App's key no longer
+      works. See why with: kubectl logs -n arc-system deployment/arc-gha-rs-controller. Delete the runner scale set in the
+      organization's or repository's Actions settings, then let the cluster go on without it: kubectl annotate
+      autoscalingrunnerset --all -n arc-runners runner-scale-set-id-
+    quiet: true
+  when: not ansible_check_mode
+
+# Before the controller, so that a run stopped in between finds it and does the rest.
+- name: Remove the controller's CRDs
+  ansible.builtin.command: >-
+    k3s kubectl delete customresourcedefinition --ignore-not-found --timeout=120s
+    autoscalinglisteners.actions.github.com autoscalingrunnersets.actions.github.com
+    ephemeralrunners.actions.github.com ephemeralrunnersets.actions.github.com
+  when: github_runner_controller_goes
+  changed_when: true
+
+- name: Remove the controller
+  ansible.builtin.command: "{{ _github_runner_helm }} uninstall arc --namespace=arc-system --wait --timeout=5m"
+  environment:
+    KUBECONFIG: "{{ _github_runner_kubeconfig }}"
+  when: github_runner_controller_goes
+  changed_when: true

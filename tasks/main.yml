@@ -1,0 +1,30 @@
+---
+- name: Check the settings and the machine
+  ansible.builtin.import_tasks: assert.yml
+
+- name: Kubernetes
+  ansible.builtin.import_tasks: k3s.yml
+
+- name: Ask whether the cluster answers
+  ansible.builtin.command: k3s kubectl get --raw /readyz
+  register: github_runner_ready
+  changed_when: false
+  check_mode: false
+  failed_when: not ansible_check_mode and github_runner_ready.rc != 0
+
+# In check mode on a new machine there is no cluster to compare with.
+- name: What runs in it
+  when: github_runner_ready.rc | default(1) == 0
+  block:
+    - name: The caches the jobs share
+      ansible.builtin.import_tasks: caches.yml
+
+    # In check mode after a run that was cut off, Helm may not be there yet.
+    - name: The controller and the runners
+      when: github_runner_helm_there.stat.exists
+      block:
+        - name: What must be replaced
+          ansible.builtin.import_tasks: replace.yml
+
+        - name: The runners
+          ansible.builtin.import_tasks: runners.yml

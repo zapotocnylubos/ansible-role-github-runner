@@ -1,0 +1,20 @@
+---
+# Makes what the template github_runner_objects describes so in the cluster, and says whether that changed anything.
+- name: "Compare with the cluster: {{ github_runner_objects }}"
+  ansible.builtin.command:
+    cmd: k3s kubectl diff --server-side --force-conflicts --filename=-
+    stdin: "{{ lookup('ansible.builtin.template', github_runner_objects ~ '.yml.j2') }}"
+  register: github_runner_diff
+  changed_when: github_runner_diff.rc != 0
+  # 1 is a difference. In check mode a namespace may be missing, which is one too.
+  failed_when: github_runner_diff.rc > 1 and not (ansible_check_mode and 'not found' in github_runner_diff.stderr)
+  check_mode: false
+  no_log: "{{ github_runner_objects == 'secret' }}"
+
+- name: "Apply to the cluster: {{ github_runner_objects }}"
+  ansible.builtin.command:
+    cmd: k3s kubectl apply --server-side --force-conflicts --filename=-
+    stdin: "{{ lookup('ansible.builtin.template', github_runner_objects ~ '.yml.j2') }}"
+  when: github_runner_diff.rc != 0
+  changed_when: true
+  no_log: "{{ github_runner_objects == 'secret' }}"

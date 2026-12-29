@@ -1,0 +1,48 @@
+---
+argument_specs:
+  main:
+    short_description: Self-hosted GitHub Actions runners, a fresh one for every job.
+    description:
+      - GitHub's Actions Runner Controller on a single-node k3s, with Docker in every job, mirrors of Docker Hub and
+        ghcr.io, and a BuildKit the jobs share. For a machine of its own.
+    options:
+      github_runner_url:
+        type: str
+        required: true
+        description: Whose jobs it runs, https://github.com/<organization> or https://github.com/<owner>/<repository>.
+      github_runner_name:
+        type: str
+        required: true
+        description: What workflows write in runs-on, up to 45 lowercase letters, digits and dashes.
+      github_runner_app_id:
+        type: str
+        required: true
+        description: The GitHub App's ID or client ID.
+      github_runner_installation_id:
+        type: str
+        required: true
+        description: The number at the end of the address of the App's installation.
+      github_runner_private_key:
+        type: str
+        required: true
+        no_log: true
+        description: The App's private key, the whole PEM file.
+      github_runner_group:
+        type: str
+        default: default
+        description: The runner group they join, which must exist.
+      github_runner_min:
+        type: int
+        default: 0
+        description: Runners kept waiting for a job.
+      github_runner_max:
+        type: int
+        default: 4
+        description: The most runners at once.
+      github_runner_memory:
+        type: str
+        default: 8Gi
+        description: The most memory a job's own steps may use, 2Gi or more.
+      github_runner_image:
+        type: str
+        description: The image a job's steps run in, GitHub's or one built on it.

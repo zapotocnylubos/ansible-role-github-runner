@@ -1,0 +1,22 @@
+---
+- name: Apply the controller {{ verify_version }}
+  ansible.builtin.include_role:
+    name: "{{ verify_role }}"
+  vars:
+    _github_runner_scheme: http
+    _github_runner_arc_version: "{{ verify_version }}"
+    _github_runner_drain_minutes: 3
+    github_runner_name: fresh
+
+- name: It is the one that runs, and its runners listen
+  ansible.builtin.command: k3s kubectl get deployment -n arc-system arc-gha-rs-controller -o jsonpath={.spec.template.spec.containers[0].image}
+  register: verify_image
+  changed_when: false
+  failed_when: not verify_image.stdout.endswith(':' ~ verify_version)
+
+- name: Its CRDs are its own
+  ansible.builtin.command:
+    argv: [k3s, kubectl, get, autoscalingrunnerset, fresh, --namespace=arc-runners, '--output=jsonpath={.metadata.labels.app\.kubernetes\.io/version}']
+  register: verify_label
+  changed_when: false
+  failed_when: verify_label.stdout != verify_version

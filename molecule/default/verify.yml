@@ -1,0 +1,318 @@
+---
+- name: Verify
+  hosts: runner
+  become: true
+  vars:
+    verify_role: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+    verify_github: "http://{{ github_address }}/test"
+    # Docker Hub's and ghcr.io's, small and public.
+    verify_hub_image: busybox:1.37
+    verify_ghcr_image: ghcr.io/containerd/busybox:1.36
+  tasks:
+    - name: GitHub knows the runners, in their group
+      ansible.builtin.uri:
+        url: "{{ verify_github }}/state"
+      register: verify_state
+      failed_when: >-
+        verify_state.json.scale_sets | map(attribute='name') | list != ['test-runners']
+        or verify_state.json.scale_sets[0].runnerGroupId != 2
+        or verify_state.json.capacity != 2
+
+    - name: Refusals that change nothing
+      ansible.builtin.include_tasks: refused.yml
+      loop:
+        - {why: an address without TLS, says: github_runner_url, vars: {scheme: https}}
+        - {why: an address with a trailing slash, says: github_runner_url, vars: {url: "http://github.example.com/acme/"}}
+        - {why: an enterprise, says: github_runner_url, vars: {url: "http://github.example.com/enterprises/acme"}}
+        - {why: a name in capitals, says: github_runner_name, vars: {name: Runners}}
+        - {why: an App that is no number, says: github_runner_app_id, vars: {app_id: my-app}}
+        - why: a key without its lines
+          says: github_runner_private_key
+          vars: {private_key: "-----BEGIN RSA PRIVATE KEY----- MII -----END RSA PRIVATE KEY-----"}
+        - {why: a name YAML reads as something else, says: github_runner_name, vars: {name: "on"}}
+        - {why: a group with a quote in it, says: github_runner_group, vars: {group: 'my "group"'}}
+        - {why: no runners at all, says: github_runner_max, vars: {max: 0}}
+        - {why: more waiting than there may be, says: github_runner_min, vars: {min: 3}}
+        - {why: less memory than a runner asks for, says: github_runner_memory, vars: {memory: 512Mi}}
+      loop_control:
+        loop_var: verify_refusal
+        label: "{{ verify_refusal.why }}"
+
+    - name: A k3s without the role's marker
+      ansible.builtin.command: mv /var/lib/github-runner-role/cluster /root/marker
+      changed_when: true
+
+    - name: It is refused
+      ansible.builtin.include_tasks: refused.yml
+      vars:
+        verify_refusal: {why: a k3s made otherwise, says: did not make}
+
+    - name: The marker again
+      ansible.builtin.command: mv /root/marker /var/lib/github-runner-role/cluster
+      changed_when: true
+
+    # The real runner would ask GitHub for its job's steps. This one runs until the stand-in says the job is done.
+    - name: Build a runner image on the shared BuildKit, as a user makes one of their own
+      args:
+        executable: /bin/bash
+      ansible.builtin.shell: |
+        set -euo pipefail
+        in_buildkit() { k3s kubectl exec -n ci-cache deployment/buildkitd -- "$@"; }
+        # As arguments: kubectl exec can lose a short input.
+        write() { in_buildkit sh -c 'mkdir -p /tmp/image && printf "%s\n" "$2" > "/tmp/image/$1"' sh "$@"; }
+        write run.sh '#!/bin/bash
+        until curl -fsS "http://{{ github_address }}/test/work?runner=$HOSTNAME"; do sleep 1; done'
+        write Dockerfile 'FROM {{ (lookup('ansible.builtin.file', verify_role ~ '/defaults/main.yml') | from_yaml).github_runner_image }}
+        COPY --chmod=755 run.sh /home/runner/run.sh'
+        in_buildkit buildctl build --frontend=dockerfile.v0 --local=context=/tmp/image --local=dockerfile=/tmp/image \
+          --output=type=docker,name=docker.io/test/runner:1,dest=/tmp/image.tar
+        in_buildkit cat /tmp/image.tar | k3s ctr images import -
+        in_buildkit rm -r /tmp/image /tmp/image.tar
+      changed_when: true
+
+    - name: Run the jobs in it
+      ansible.builtin.include_role:
+        name: "{{ verify_role }}"
+      vars:
+        _github_runner_scheme: http
+        github_runner_image: docker.io/test/runner:1
+
+    - name: Queue a job on GitHub
+      ansible.builtin.uri:
+        url: "{{ verify_github }}/queue"
+
+    - name: A fresh runner takes it
+      ansible.builtin.command:
+        argv:
+          - k3s
+          - kubectl
+          - get
+          - ephemeralrunners
+          - --namespace=arc-runners
+          - '--output=jsonpath={range .items[?(@.status.jobId=="job-1")]}{.metadata.name}{" "}{.status.phase}{end}'
+      register: verify_runner
+      until: verify_runner.stdout is match('^test-runners-\S+ Running$')
+      retries: 60
+      delay: 3
+      changed_when: false
+
+    - name: It is up
+      ansible.builtin.command: >-
+        k3s kubectl wait --for=condition=Ready --timeout=120s --namespace=arc-runners pod/{{ verify_runner.stdout.split()[0] }}
+      changed_when: false
+
+    - name: Work as its job does
+      ansible.builtin.command:
+        argv: [k3s, kubectl, exec, -n, arc-runners, "{{ verify_runner.stdout.split()[0] }}", -c, runner, --, bash, -euxc, "{{ item }}"]
+      loop:
+        - docker run --rm {{ verify_hub_image }} echo works
+        - docker pull {{ verify_ghcr_image }}
+        - sudo -n true
+        - |
+          printf 'FROM {{ verify_hub_image }}\nRUN echo built\n' > /tmp/Dockerfile
+          docker buildx create --name shared --driver remote tcp://buildkitd.ci-cache.svc.cluster.local:1234
+          docker buildx build --builder shared --output type=cacheonly --file /tmp/Dockerfile /tmp
+      changed_when: true
+
+    - name: The images came through the mirrors
+      ansible.builtin.command: >-
+        k3s kubectl exec -n ci-cache deployment/{{ item.mirror }} --
+        ls /var/lib/registry/docker/registry/v2/repositories/{{ item.image }}
+      loop:
+        - {mirror: mirror-docker-hub, image: library/busybox}
+        - {mirror: mirror-ghcr, image: containerd/busybox}
+      changed_when: false
+
+    - name: Nothing but the runners reaches the caches
+      ansible.builtin.shell: |
+        set -u
+        k3s kubectl run stranger --image={{ verify_hub_image }} --restart=Never --command -- sleep 600
+        k3s kubectl wait --for=condition=Ready pod/stranger --timeout=120s || exit 9
+        for try in 1 2 3; do
+          for port in mirror-ghcr:5000 buildkitd:1234; do
+            k3s kubectl exec stranger -- nc -w 3 -z "${port%:*}.ci-cache.svc.cluster.local" "${port#*:}" && exit 1
+          done
+        done
+        k3s kubectl exec stranger -- nslookup mirror-ghcr.ci-cache.svc.cluster.local >/dev/null || exit 8
+        k3s kubectl delete pod stranger --now
+      changed_when: true
+
+    - name: Restart k3s under the job
+      ansible.builtin.systemd_service:
+        name: k3s
+        state: restarted
+
+    - name: Another name, while the job goes on for longer than the role waits
+      ansible.builtin.include_tasks: refused.yml
+      vars:
+        verify_refusal: {why: another name under a job that does not end, says: still there, vars: {name: renamed}}
+
+    - name: Read the runners it left
+      ansible.builtin.command: k3s kubectl get autoscalingrunnersets -n arc-runners --output=json
+      register: verify_sets
+      changed_when: false
+
+    - name: They take jobs as before
+      vars:
+        sets: "{{ (verify_sets.stdout | from_json)['items'] }}"
+      ansible.builtin.assert:
+        that:
+          - sets | map(attribute='metadata.name') | list == ['test-runners']
+          - sets[0].spec.maxRunners == 2
+          - "'github-runner-role/before' not in sets[0].metadata.annotations"
+
+    - name: End the job in 45 seconds
+      ansible.builtin.command: systemd-run --on-active=45 curl -fsS {{ verify_github }}/finish
+      changed_when: true
+
+    - name: Rename the runners meanwhile
+      ansible.builtin.include_role:
+        name: "{{ verify_role }}"
+      vars:
+        _github_runner_scheme: http
+        _github_runner_drain_minutes: 5
+        github_runner_name: renamed
+        github_runner_image: docker.io/test/runner:1
+
+    - name: The job ran to its end first, and GitHub knows only the new name
+      ansible.builtin.uri:
+        url: "{{ verify_github }}/state"
+      register: verify_state
+      failed_when: >-
+        verify_state.json.completed != [verify_runner.stdout.split()[0]]
+        or verify_state.json.scale_sets | map(attribute='name') | list != ['renamed']
+
+    - name: A group GitHub does not know, on runners that listen
+      ansible.builtin.include_tasks: refused.yml
+      vars:
+        verify_refusal: {why: a group GitHub does not know, says: do not listen, vars: {name: renamed, group: "Team #1: ci"}}
+
+    - name: An App GitHub does not let in
+      ansible.builtin.include_tasks: refused.yml
+      vars:
+        verify_refusal:
+          why: an App GitHub does not know
+          says: do not listen
+          vars:
+            name: renamed
+            app_id: "3333"
+            private_key: "{{ lookup('ansible.builtin.file', molecule_keys ~ '/app-2.pem') }}"
+
+    - name: The same, with another name
+      ansible.builtin.include_tasks: refused.yml
+      vars:
+        verify_refusal:
+          why: an App GitHub does not know and another name
+          says: nothing was removed
+          vars:
+            name: another
+            app_id: "3333"
+            private_key: "{{ lookup('ansible.builtin.file', molecule_keys ~ '/app-2.pem') }}"
+
+    - name: The runners before it are still there
+      ansible.builtin.command: k3s kubectl get autoscalingrunnersets -n arc-runners -o jsonpath={.items[*].metadata.name}
+      register: verify_sets
+      changed_when: false
+      failed_when: verify_sets.stdout != 'renamed'
+
+    - name: Let the new App in, and the old one no more
+      ansible.builtin.uri:
+        url: "{{ verify_github }}/let-in?app=3333"
+
+    - name: Leave the runners as a run that was cut off does
+      ansible.builtin.command:
+        argv:
+          - k3s
+          - kubectl
+          - patch
+          - autoscalingrunnerset
+          - renamed
+          - --namespace=arc-runners
+          - --type=merge
+          - >-
+            --patch={"metadata":{"annotations":{"github-runner-role/before":"{}"}},"spec":{"minRunners":0,"maxRunners":0}}
+      changed_when: true
+
+    - name: Let the runners wait for jobs
+      ansible.builtin.uri:
+        url: "{{ verify_github }}/idle"
+
+    - name: Apply the new App's key, with a runner that waits
+      ansible.builtin.include_role:
+        name: "{{ verify_role }}"
+      vars:
+        _github_runner_scheme: http
+        github_runner_name: renamed
+        github_runner_app_id: "3333"
+        github_runner_private_key: "{{ lookup('ansible.builtin.file', molecule_keys ~ '/app-2.pem') }}"
+        github_runner_min: 1
+        github_runner_image: docker.io/test/runner:1
+
+    - name: Only the new App's credentials are left
+      ansible.builtin.command: >-
+        k3s kubectl get secrets -n arc-runners -l app.kubernetes.io/managed-by=github-runner-role
+        -o jsonpath={.items[*].data.github_app_id}
+      register: verify_secrets
+      changed_when: false
+      failed_when: verify_secrets.stdout | b64decode != '3333' or ' ' in verify_secrets.stdout
+
+    - name: The waiting runner is there, and jobs are taken again
+      ansible.builtin.uri:
+        url: "{{ verify_github }}/state"
+      register: verify_state
+      until: verify_state.json.capacity == 2 and verify_state.json.runners.values() | select('match', 'renamed-') | list | length > 0
+      retries: 30
+      delay: 3
+
+    - name: Wait until its container runs
+      ansible.builtin.command: k3s kubectl wait --for=condition=Ready pod --all --namespace=arc-runners --timeout=120s
+      changed_when: false
+
+    - name: Let the first App in again, and the second no more
+      ansible.builtin.uri:
+        url: "{{ verify_github }}/let-in?app=1111"
+
+    - name: Apply the first key and another name at once
+      ansible.builtin.include_role:
+        name: "{{ verify_role }}"
+      vars:
+        _github_runner_scheme: http
+        _github_runner_drain_minutes: 3
+        github_runner_name: fresh
+
+    - name: Replace the controller with an older one, then with the role's
+      ansible.builtin.include_tasks: version.yml
+      loop:
+        - 0.14.2
+        - "{{ (lookup('ansible.builtin.file', verify_role ~ '/vars/main.yml') | from_yaml)._github_runner_arc_version }}"
+      loop_control:
+        loop_var: verify_version
+
+    - name: Lose the runners behind Helm's back
+      ansible.builtin.command: k3s kubectl delete autoscalingrunnerset fresh --namespace=arc-runners --timeout=120s
+      changed_when: true
+
+    - name: The next run brings them back
+      ansible.builtin.include_role:
+        name: "{{ verify_role }}"
+      vars:
+        _github_runner_scheme: http
+        github_runner_name: fresh
+
+    - name: Nothing was killed for its memory
+      ansible.builtin.command: >-
+        k3s kubectl get pods --all-namespaces --output=jsonpath={.items[*].status.containerStatuses[*].lastState.terminated.reason}
+      register: verify_pods
+      changed_when: false
+      failed_when: "'OOMKilled' in verify_pods.stdout"
+
+    - name: No key in what the machine keeps readable
+      args:
+        executable: /bin/bash
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if grep -rlE 'PRIVATE KEY' /var/lib/github-runner-role /etc/systemd/system/k3s.service; then exit 1; fi
+        k3s kubectl get autoscalingrunnersets --all-namespaces -o yaml > /root/sets.yml
+        if grep 'PRIVATE KEY' /root/sets.yml; then exit 1; fi
+        test "$(stat -c %a /etc/rancher/k3s/k3s.yaml)" = 600
+      changed_when: false

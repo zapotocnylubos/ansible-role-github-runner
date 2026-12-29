@@ -1,0 +1,35 @@
+---
+# One run of the role with verify_refusal.vars set: it must fail, and its message must say verify_refusal.says.
+- name: Run with {{ verify_refusal.why }}
+  vars:
+    given: "{{ verify_refusal.vars | default({}) }}"
+  block:
+    - name: Apply the role
+      ansible.builtin.include_role:
+        name: "{{ verify_role }}"
+      vars:
+        _github_runner_scheme: "{{ given.scheme | default('http') }}"
+        _github_runner_listen_tries: 9
+        _github_runner_drain_minutes: 0.5
+        github_runner_url: "{{ given.url | default('http://' ~ github_address ~ '/acme') }}"
+        github_runner_name: "{{ given.name | default('test-runners') }}"
+        github_runner_app_id: "{{ given.app_id | default('1111') }}"
+        github_runner_installation_id: "{{ given.installation_id | default('2222') }}"
+        github_runner_private_key: "{{ given.private_key | default(lookup('ansible.builtin.file', molecule_keys ~ '/app-1.pem')) }}"
+        github_runner_group: "{{ given.group | default('ci') }}"
+        github_runner_min: "{{ given.min | default(0) }}"
+        github_runner_max: "{{ given.max | default(2) }}"
+        github_runner_memory: "{{ given.memory | default('2Gi') }}"
+
+    - name: Not refused
+      ansible.builtin.fail:
+        msg: "The role took {{ verify_refusal.why }}; it should have refused it."
+      register: verify_not_refused
+  rescue:
+    - name: Refused, saying why
+      ansible.builtin.assert:
+        that:
+          - verify_not_refused is not defined
+          - verify_refusal.says in (ansible_failed_result.msg | default(''))
+        fail_msg: "Refused with: {{ ansible_failed_result.msg | default('') }}"
+        quiet: true

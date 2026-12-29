@@ -1,0 +1,16 @@
+[grpc]
+  address = ["tcp://0.0.0.0:1234", "unix:///run/buildkit/buildkitd.sock"]
+
+# Shares of the disk, which the jobs and the mirrors use too: never more than 40%, less when under 20% is free.
+[worker.oci]
+  enabled = true
+  gc = true
+  reservedSpace = "10%"
+  maxUsedSpace = "40%"
+  minFreeSpace = "20%"
+
+[worker.containerd]
+  enabled = false
+
+# No mirrors: it keeps the base images it pulled in its own cache, and with no limit on how long it tries to connect, a
+# mirror that is down would hold each pull for minutes.

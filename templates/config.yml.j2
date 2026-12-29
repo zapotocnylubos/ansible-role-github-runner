@@ -1,0 +1,8 @@
+# {{ ansible_managed }}
+# One node, with nothing reached from outside: no ingress, no load balancer.
+write-kubeconfig-mode: "0600"
+secrets-encryption: true
+disable:
+  - traefik
+  - servicelb
+  - metrics-server

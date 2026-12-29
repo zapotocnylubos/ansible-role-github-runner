@@ -1,0 +1,43 @@
+---
+# Downloads are checked against the checksums of their release.
+_github_runner_k3s_version: v1.37.4+k3s1
+_github_runner_helm_version: v4.3.3
+# GitHub's Actions Runner Controller, both of its charts.
+_github_runner_arc_version: 0.15.1
+_github_runner_arc_charts: oci://ghcr.io/actions/actions-runner-controller-charts
+_github_runner_dind_image: docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
+_github_runner_mirror_image: registry:3.1.5@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586
+_github_runner_buildkit_image: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+_github_runner_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts.architecture] | default('') }}"
+_github_runner_state_dir: /var/lib/github-runner-role
+_github_runner_dir: /opt/github-runner
+_github_runner_helm: "{{ _github_runner_dir }}/helm"
+_github_runner_helm_wanted: "{{ _github_runner_dir }}/helm-{{ _github_runner_helm_version }}/linux-{{ _github_runner_arch }}/helm"
+_github_runner_kubeconfig: /etc/rancher/k3s/k3s.yaml
+
+_github_runner_mirrors:
+  - name: docker-hub
+    registry: docker.io
+    upstream: https://registry-1.docker.io
+  - name: ghcr
+    registry: ghcr.io
+    upstream: https://ghcr.io
+
+# Only the tests change this, whose GitHub is a stand-in without a certificate.
+_github_runner_scheme: https
+_github_runner_url_pattern: "^{{ _github_runner_scheme }}://[a-z0-9.-]+(:[0-9]+)?/(?!enterprises/)[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?\\Z"
+
+# The credentials' secret is named after what it holds: with new ones the scale set names another secret, so the
+# controller and the listener take them at once. The url is not part of it, as it is not in the secret.
+_github_runner_secret: >-
+  github-app-{{ [github_runner_app_id, github_runner_installation_id, github_runner_private_key | trim]
+                | join('\n') | hash('sha256') | truncate(16, true, '') }}
+
+# The annotation that keeps what a scale set was told before it was left without room for jobs.
+_github_runner_note: github-runner-role/before
+
+# How long running jobs may take to finish when the runners must be replaced, in minutes.
+_github_runner_drain_minutes: 60
+# How often to ask, every 5 seconds, whether the runners listen for jobs.
+_github_runner_listen_tries: 60

@@ -1,0 +1,10 @@
+---
+- name: Converge
+  hosts: runner
+  become: true
+  tasks:
+    - name: Apply the role
+      ansible.builtin.include_role:
+        name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+      vars:
+        _github_runner_scheme: http

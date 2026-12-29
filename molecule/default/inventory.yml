@@ -1,0 +1,41 @@
+---
+all:
+  vars:
+    molecule_network: github-runner-test
+    molecule_subnet: 10.89.111.0/24
+    molecule_keys: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}"
+    # The machine's own address inside QEMU's network, where the stand-in for GitHub answers.
+    github_address: 10.0.2.15:8080
+  children:
+    hosts_under_test:
+      vars:
+        ansible_host: "{{ container_ip }}"
+        ansible_user: tester
+        ansible_ssh_private_key_file: "{{ molecule_keys }}/ssh"
+        ansible_ssh_common_args: -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o ServerAliveInterval=15
+      hosts:
+        runner:
+          container_name: github-runner-test-host
+          container_ip: 10.89.111.10
+          github_runner_url: "http://{{ github_address }}/acme"
+          github_runner_name: test-runners
+          github_runner_app_id: 1111
+          github_runner_installation_id: 2222
+          github_runner_private_key: "{{ lookup('ansible.builtin.file', molecule_keys ~ '/app-1.pem') }}"
+          github_runner_group: ci
+          github_runner_max: 2
+          github_runner_memory: 2Gi
+          baseline_admins:
+            - name: tester
+              keys:
+                - "{{ lookup('ansible.builtin.file', molecule_keys ~ '/ssh.pub') }}"
+          baseline_ssh_from: ["{{ molecule_subnet }}"]
+          # The README's recipe, and the stand-in for GitHub.
+          baseline_firewall_open:
+            - {port: 53, proto: udp, from: [cni0]}
+            - {port: 53, from: [cni0]}
+            - {port: 443, from: [cni0]}
+            - {port: 1234, from: [cni0]}
+            - {port: 5000, from: [cni0]}
+            - {port: 6443, from: [cni0]}
+            - {port: 8080, from: [cni0]}

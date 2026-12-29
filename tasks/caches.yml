@@ -1,0 +1,44 @@
+---
+- name: The namespaces
+  ansible.builtin.include_tasks: objects.yml
+  vars:
+    github_runner_objects: namespaces
+
+- name: The mirrors and BuildKit
+  ansible.builtin.include_tasks: objects.yml
+  vars:
+    github_runner_objects: caches
+
+# The mirrors ask their registries for an answer as they start, so this also shows that containers reach the internet.
+- name: Check that they run
+  when: not ansible_check_mode
+  block:
+    - name: Wait until they answer
+      ansible.builtin.command: >-
+        k3s kubectl wait --for=condition=Available --namespace=ci-cache --timeout=300s
+        deployment/buildkitd {{ _github_runner_mirrors | map(attribute='name') | map('regex_replace', '^', 'deployment/mirror-') | join(' ') }}
+      changed_when: false
+  rescue:
+    - name: Ask them why not
+      args:
+        executable: /bin/bash
+      ansible.builtin.shell: |
+        set -o pipefail
+        k3s kubectl get pods --namespace=ci-cache
+        k3s kubectl logs --namespace=ci-cache deployment/mirror-ghcr --tail=100 | grep -E '^panic|level=(error|fatal)' | tail -n 3
+      register: github_runner_caches
+      changed_when: false
+      failed_when: false
+
+    - name: Say why the caches do not run
+      ansible.builtin.fail:
+        msg: >-
+          The mirrors and BuildKit do not run. When a mirror cannot reach its registry, the machine's firewall most likely
+          stops the cluster's own containers, on cni0: see the firewall in the README's Recipes.
+          {{ github_runner_caches.stdout }}
+
+# Available may still be the one before a change.
+- name: Wait until none of an earlier version is left
+  ansible.builtin.command: k3s kubectl rollout status --namespace=ci-cache --timeout=300s deployment/{{ item }}
+  loop: "{{ _github_runner_mirrors | map(attribute='name') | map('regex_replace', '^', 'mirror-') | list + ['buildkitd'] }}"
+  changed_when: false

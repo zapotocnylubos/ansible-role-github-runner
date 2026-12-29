@@ -1,0 +1,46 @@
+---
+- name: Prepare the machine
+  hosts: runner
+  become: true
+  tasks:
+    - name: Install what the tests use
+      ansible.builtin.apt:
+        name:
+          - curl
+          - openssl
+        update_cache: true
+
+    - name: Put the App's public keys on it
+      ansible.builtin.copy:
+        src: "{{ molecule_keys }}/app-{{ item }}.pub.pem"
+        dest: "/etc/app-{{ item }}.pub.pem"
+        mode: "0644"
+      loop: [1, 2]
+
+    - name: Put the stand-in for GitHub on it
+      ansible.builtin.copy:
+        src: github.py
+        dest: /usr/local/bin/github-stand-in
+        mode: "0755"
+
+    - name: Write its unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/github-stand-in.service
+        content: |
+          [Service]
+          ExecStart=/usr/local/bin/github-stand-in http://{{ github_address }}
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+        mode: "0644"
+
+    - name: Start it
+      ansible.builtin.systemd_service:
+        name: github-stand-in
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Close the machine with the baseline role
+      ansible.builtin.include_role:
+        name: zapotocnylubos.baseline

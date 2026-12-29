@@ -1,0 +1,78 @@
+---
+- name: Create
+  hosts: runner
+  gather_facts: false
+  tasks:
+    - name: Make the keys the tests use
+      delegate_to: localhost
+      ansible.builtin.shell: |
+        set -eu
+        cd {{ molecule_keys | quote }}
+        rm -f ssh ssh.pub app-*.pem
+        ssh-keygen -q -t ed25519 -N '' -f ssh
+        for n in 1 2; do
+          openssl genrsa -traditional -out "app-$n.pem" 2048
+          openssl rsa -in "app-$n.pem" -pubout -out "app-$n.pub.pem"
+        done
+      changed_when: true
+
+    - name: Create the network
+      delegate_to: localhost
+      ansible.builtin.command: docker network create --subnet {{ molecule_subnet }} {{ molecule_network }}
+      changed_when: true
+
+    # QEMU's own network needs no privilege: only its SSH port is passed on, to the container's address.
+    - name: Boot the virtual machine
+      delegate_to: localhost
+      ansible.builtin.command:
+        argv:
+          - docker
+          - run
+          - --detach
+          - --name={{ container_name }}
+          - --network={{ molecule_network }}
+          - --ip={{ container_ip }}
+          - --device=/dev/kvm
+          - --env=SSH_KEY={{ lookup('ansible.builtin.file', molecule_keys ~ '/ssh.pub') }}
+          - debian:13
+          - bash
+          - -ec
+          - |
+            apt-get update -qq
+            case $(dpkg --print-architecture) in
+              amd64) qemu="qemu-system-x86_64 -machine q35"; package=qemu-system-x86 ;;
+              arm64) qemu="qemu-system-aarch64 -machine virt -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
+                     package="qemu-system-arm qemu-efi-aarch64" ;;
+            esac
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              $package qemu-utils cloud-image-utils curl ca-certificates
+            curl -fsSL --retry 5 -o /disk.qcow2 \
+              "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-$(dpkg --print-architecture).qcow2"
+            qemu-img resize -q /disk.qcow2 40G
+            cat > /user-data <<EOF
+            #cloud-config
+            hostname: runner
+            users:
+              - name: tester
+                shell: /bin/bash
+                sudo: ALL=(ALL) NOPASSWD:ALL
+                ssh_authorized_keys:
+                  - $SSH_KEY
+            EOF
+            echo 'instance-id: test' > /meta-data
+            cloud-localds /seed.iso /user-data /meta-data
+            exec $qemu -enable-kvm -cpu host -smp 4 -m 8G -display none -serial stdio \
+              -drive file=/disk.qcow2,if=virtio,cache=unsafe,discard=unmap \
+              -drive file=/seed.iso,if=virtio,format=raw \
+              -netdev user,id=net,hostfwd=tcp::22-:22 -device virtio-net-pci,netdev=net
+      changed_when: true
+
+    - name: Wait until it takes logins
+      ansible.builtin.wait_for_connection:
+        timeout: 420
+        sleep: 3
+
+    - name: Wait until its first boot is done
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+      failed_when: false
