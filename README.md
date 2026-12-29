@@ -10,7 +10,7 @@ It is GitHub's own [Actions Runner Controller](https://github.com/actions/action
 
 ## What you get
 
-- **One line in a workflow:** `runs-on: my-runners`. The rest of the workflow stays as it was.
+- **One line in a workflow:** `runs-on: acme`. The rest of the workflow stays as it was.
 - **A clean runner for every job,** thrown away after it, so no job finds what another left. As many run at once as the
   machine fits, up to your limit.
 - **Docker in every job:** `docker run`, `services:`, `container:` and image builds work.
@@ -57,7 +57,7 @@ roles:
 ```yaml
 # host_vars/ci.yml
 github_runner_url: https://github.com/acme
-github_runner_name: my-runners
+github_runner_name: acme
 github_runner_app_id: 123456
 github_runner_installation_id: 12345678
 github_runner_private_key: "{{ vault_github_runner_private_key }}"
@@ -77,7 +77,7 @@ Then in a workflow:
 ```yaml
 jobs:
   test:
-    runs-on: my-runners
+    runs-on: acme
     steps:
       - run: docker run --rm hello-world
 ```
@@ -87,7 +87,7 @@ jobs:
 | Variable                        | Default   | What it does                                                                         |
 | ------------------------------- | --------- | ------------------------------------------------------------------------------------ |
 | `github_runner_url`             | required  | Whose jobs it runs: `https://github.com/<organization>` or `https://github.com/<owner>/<repository>`. |
-| `github_runner_name`            | required  | What workflows write in `runs-on`.                                                   |
+| `github_runner_name`            | required  | What workflows write in `runs-on`, such as the organization's name.                  |
 | `github_runner_app_id`          | required  | The GitHub App's ID or client ID.                                                    |
 | `github_runner_installation_id` | required  | The number at the end of the address of its installation.                            |
 | `github_runner_private_key`     | required  | Its private key, the whole PEM file.                                                 |
@@ -172,7 +172,7 @@ Keep its base current: GitHub stops giving jobs to runners some weeks after a ne
 - **Taking it down:** remove the runners from GitHub first, then delete the machine:
 
   ```sh
-  sudo KUBECONFIG=/etc/rancher/k3s/k3s.yaml /opt/github-runner/helm uninstall my-runners -n arc-runners --wait --cascade=foreground
+  sudo KUBECONFIG=/etc/rancher/k3s/k3s.yaml /opt/github-runner/helm uninstall acme -n arc-runners --wait --cascade=foreground
   ```
 
 ## Development
