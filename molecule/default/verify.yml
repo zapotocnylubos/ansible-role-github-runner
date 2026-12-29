@@ -58,16 +58,17 @@
       ansible.builtin.shell: |
         set -euo pipefail
         in_buildkit() { k3s kubectl exec -n ci-cache deployment/buildkitd -- "$@"; }
-        # As arguments: kubectl exec can lose a short input.
+        # Nothing goes through kubectl exec's streams, which can lose it: files go in as arguments, and the image comes out
+        # through BuildKit's volume.
         write() { in_buildkit sh -c 'mkdir -p /tmp/image && printf "%s\n" "$2" > "/tmp/image/$1"' sh "$@"; }
         write run.sh '#!/bin/bash
         until curl -fsS "http://{{ github_address }}/test/work?runner=$HOSTNAME"; do sleep 1; done'
         write Dockerfile 'FROM {{ (lookup('ansible.builtin.file', verify_role ~ '/defaults/main.yml') | from_yaml).github_runner_image }}
         COPY --chmod=755 run.sh /home/runner/run.sh'
         in_buildkit buildctl build --frontend=dockerfile.v0 --local=context=/tmp/image --local=dockerfile=/tmp/image \
-          --output=type=docker,name=docker.io/test/runner:1,dest=/tmp/image.tar
-        in_buildkit cat /tmp/image.tar | k3s ctr images import -
-        in_buildkit rm -r /tmp/image /tmp/image.tar
+          --output=type=docker,name=docker.io/test/runner:1,dest=/var/lib/buildkit/image.tar
+        k3s ctr images import /var/lib/rancher/k3s/storage/*_ci-cache_buildkitd/image.tar
+        in_buildkit rm -r /tmp/image /var/lib/buildkit/image.tar
       changed_when: true
 
     - name: Run the jobs in it
